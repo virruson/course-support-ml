@@ -1,18 +1,24 @@
 import argparse
 import csv
 import platform
+import subprocess
 from hashlib import sha256
 from io import StringIO
+from os import getenv
 from pathlib import Path
 
+import mlflow
+import mlflow.sklearn
 import sklearn
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score
+from sklearn.metrics import accuracy_score, confusion_matrix
 from sklearn.pipeline import make_pipeline
 
 
-DATA_DIR = Path(__file__).resolve().parent / "data"
+PROJECT_DIR = Path(__file__).resolve().parent
+DATA_DIR = PROJECT_DIR / "data"
+EXPERIMENT_NAME = "course-support-ml"
 EVAL_VERSION = "eval-v1"
 EVAL_SHA256 = "8e9fcdb1073d59f6ba2c3b442a26e62313bd1cc09b7ac2b020805e6339358077"
 QUALITY_THRESHOLD = 0.80
@@ -49,6 +55,23 @@ def validate_text(text):
     return None
 
 
+def git_tags():
+    # Коммит указывает на сохраненный код. Отдельно отмечаем локальные правки.
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=PROJECT_DIR, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        changes = subprocess.check_output(
+            ["git", "status", "--porcelain", "--", "train.py", "requirements.txt", "data/"],
+            cwd=PROJECT_DIR,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return {"git_commit": "unknown", "git_dirty": "unknown"}
+    return {"git_commit": commit, "git_dirty": str(bool(changes)).lower()}
+
+
 def main():
     parser = argparse.ArgumentParser(description="Обучить и проверить одну версию модели.")
     parser.add_argument("--version", choices=VERSIONS, required=True)
@@ -70,19 +93,71 @@ def main():
 
     valid_rows = [row for row in eval_rows if row["expected_category"]]
     invalid_count = sum(bool(row["expected_error"]) for row in eval_rows)
-    model = make_pipeline(
-        TfidfVectorizer(ngram_range=ngram_range),
-        LogisticRegression(max_iter=MAX_ITER, random_state=RANDOM_STATE),
-    )
-    model.fit(
-        [row["text"].strip() for row in train_rows],
-        [row["category"] for row in train_rows],
-    )
+    mlflow.set_tracking_uri(getenv("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000"))
+    mlflow.set_experiment(EXPERIMENT_NAME)
+    with mlflow.start_run(run_name=args.version) as run:
+        mlflow.set_tags({
+            **git_tags(),
+            "model_version": args.version,
+            "eval_version": EVAL_VERSION,
+            "train_sha256": TRAIN_FILES[train_file],
+            "eval_sha256": EVAL_SHA256,
+        })
+        mlflow.log_params({
+            "train_file": train_file,
+            "train_count": len(train_rows),
+            "ngram_range": str(ngram_range),
+            "max_iter": MAX_ITER,
+            "random_state": RANDOM_STATE,
+            "quality_threshold": QUALITY_THRESHOLD,
+            "python_version": platform.python_version(),
+            "scikit_learn_version": sklearn.__version__,
+            "mlflow_version": mlflow.__version__,
+        })
 
-    predictions = model.predict([row["text"].strip() for row in valid_rows])
-    expected = [row["expected_category"] for row in valid_rows]
-    accuracy = accuracy_score(expected, predictions)
-    correct = sum(actual == label for actual, label in zip(predictions, expected))
+        model = make_pipeline(
+            TfidfVectorizer(ngram_range=ngram_range),
+            LogisticRegression(max_iter=MAX_ITER, random_state=RANDOM_STATE),
+        )
+        model.fit(
+            [row["text"].strip() for row in train_rows],
+            [row["category"] for row in train_rows],
+        )
+        predictions = model.predict([row["text"].strip() for row in valid_rows]).tolist()
+        expected = [row["expected_category"] for row in valid_rows]
+        accuracy = accuracy_score(expected, predictions)
+        correct = sum(actual == label for actual, label in zip(predictions, expected))
+        passed = accuracy >= QUALITY_THRESHOLD
+        mlflow.set_tag("quality_gate", "passed" if passed else "blocked")
+        mlflow.log_metrics({
+            "accuracy": accuracy,
+            "correct_predictions": correct,
+            "valid_eval_count": len(valid_rows),
+            "invalid_checks_passed": invalid_count,
+        })
+
+        # По идентификатору можно найти пример в eval.csv и разобрать ошибку.
+        errors = [
+            {"id": row["id"], "expected": label, "predicted": actual}
+            for row, label, actual in zip(valid_rows, expected, predictions)
+            if actual != label
+        ]
+        labels = sorted(set(expected) | set(predictions))
+        report = {
+            "labels": labels,
+            "confusion_matrix": confusion_matrix(expected, predictions, labels=labels).tolist(),
+            "errors": errors,
+        }
+        mlflow.log_dict(report, "eval_report.json")
+        # Сохраняем TF-IDF и классификатор вместе, чтобы повторить прогноз.
+        mlflow.sklearn.log_model(
+            model,
+            name="classifier",
+            serialization_format="cloudpickle",
+            pip_requirements=str(PROJECT_DIR / "requirements.txt"),
+        )
+
+    print(f"MLflow run ID: {run.info.run_id}")
 
     print(f"Python {platform.python_version()}, scikit-learn {sklearn.__version__}")
     print(f"Версия модели: {args.version}")
@@ -93,7 +168,8 @@ def main():
     print(f"Некорректный ввод: {invalid_count} из {invalid_count} проверок пройдено.")
     print(f"Точность: {correct} из {len(valid_rows)} ({accuracy:.2%}).")
 
-    if accuracy < QUALITY_THRESHOLD:
+    # Запуск уже записан в MLflow, даже если проверка качества его блокирует.
+    if not passed:
         print(f"Выпуск заблокирован. Порог: {QUALITY_THRESHOLD:.0%}.")
         return 1
 
