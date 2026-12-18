@@ -43,10 +43,14 @@ curl -fsS -X POST http://127.0.0.1:8000/predict \
 
 ## Запуск в Docker
 
-Запусти Docker Desktop. Если MLflow еще работает в старом терминале, останови его через Ctrl+C, чтобы освободить порт 5000. Затем из папки проекта выполни:
+Открой Docker Desktop и выполняй команды из папки проекта. Если локальный MLflow уже занимает порт 5000, останови его через Ctrl+C в терминале, где он был запущен.
+
+### Первый запуск
+
+Если в MLflow еще нет модели с алиасом `active`, сначала запусти MLflow и Airflow.
 
 ```bash
-docker compose up -d --build
+docker compose up -d --build mlflow airflow
 docker compose ps
 ```
 
@@ -58,6 +62,18 @@ docker compose logs airflow
 ```
 
 Когда в логах появится `Airflow is ready`, можно открыть интерфейс. Настройки и история Airflow хранятся в томе `airflow-data`, а файлы DAG будут загружаться из папки `dags/`.
+
+Чтобы добавить активную модель, обучи `v3` по разделу [Обучение и оценка](#обучение-и-оценка) и выпусти ее по разделу [Проверка выпуска в Airflow](#проверка-выпуска-в-airflow).
+
+### Запуск всех сервисов после выпуска модели
+
+Когда в MLflow есть модель с алиасом `active`, одной командой запускаются MLflow, Airflow и FastAPI.
+
+```bash
+docker compose --profile api up -d --build --wait --wait-timeout 120
+```
+
+Запросы для проверки сервиса приведены в разделе [API в Docker](#api-в-docker).
 
 ## Обучение и оценка
 
@@ -81,6 +97,15 @@ docker compose exec airflow /home/airflow/model-venv/bin/python /workspace/train
 
 Открой [Airflow](http://127.0.0.1:8080) и выбери DAG `course_support_release`. Запускай его вручную с параметром `model_version`. DAG берет последний завершенный запуск этой версии с `git_dirty=false`, сверяет хеши данных и заново оценивает сохраненную модель на `eval-v1`.
 
+Первый выпуск `v3` можно выполнить из терминала. Когда DAG появится в списке, запусти его и проверь, что все четыре шага завершились со статусом `success`.
+
+```bash
+docker compose exec airflow airflow dags list
+docker compose exec airflow airflow dags trigger --run-id first-release-v3 \
+  --conf '{"model_version":"v3"}' course_support_release
+docker compose exec airflow airflow tasks states-for-dag-run course_support_release first-release-v3
+```
+
 | Запуск | Что должно произойти |
 |---|---|
 | v3 | Точность 14 из 15. Все четыре шага проходят. Алиас `active` указывает на версию модели из этого запуска. Для уже зарегистрированной v3 это версия 1. |
@@ -89,4 +114,35 @@ docker compose exec airflow /home/airflow/model-venv/bin/python /workspace/train
 
 Точность видна в логе задачи `evaluate_model`. Активную версию проверь в разделе **Model registry** у модели `course-support-classifier`.
 
-Чтобы остановить оба сервиса и сохранить историю, выполни `docker compose down`.
+## API в Docker
+
+После выпуска модели можно собрать образ `course-support-ml-api:local` и запустить только API с его зависимостью MLflow.
+
+```bash
+docker compose build api
+docker compose up -d --wait --wait-timeout 120 api
+docker compose ps api
+```
+
+Проверь, что у контейнера статус `healthy`, и выполни два запроса из терминала.
+
+```bash
+curl -fsS http://127.0.0.1:8000/health
+curl -fsS -X POST http://127.0.0.1:8000/predict \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"Хочу вернуть деньги за курс"}'
+```
+
+В ответе `/health` ожидается `status: ok`. В ответе `/predict` ожидается категория `Возвраты`, версия `v3` и `request_id`. Если контейнер завершился при запуске, посмотри `docker compose logs api`.
+
+Чтобы остановить сервисы и сохранить историю, выполни `docker compose --profile api down`.
+
+## Локальные тесты
+
+После установки зависимостей из `requirements.txt` запусти тесты из папки проекта.
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+Тесты проверяют три маршрута API, пустой, слишком длинный и некорректный ввод, порог выпуска 80% и повторный выпуск модели. Для проверки используются тестовая модель и подставной реестр MLflow. Запускать контейнеры не требуется.
