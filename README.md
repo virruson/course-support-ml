@@ -2,33 +2,69 @@
 
 Модель на scikit-learn принимает текст обращения и выбирает одну из пяти категорий. Обучение и оценка выполняются локально на CPU.
 
-## Установка
+## Проверка из чистой копии
 
-Из папки проекта запусти команды с Python 3.14.7.
+Понадобятся Git и Python 3.14. Выполни команды из папки репозитория. Для этой проверки используется отдельная локальная база MLflow `mlflow-local.db`.
 
 ```bash
 python3.14 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
+export MLFLOW_TRACKING_URI=sqlite:///mlflow-local.db
 ```
 
-## Запуск MLflow
-
-В первом терминале из папки проекта запусти сервер. SQLite хранит сведения о запусках, а отчеты и модели сохраняются в `mlartifacts/`.
+Обучи и проверь три версии на одном наборе. Запускай команды по отдельности. Для `v1` и `v2` код возврата 1 означает, что точность ниже порога 80%. Все три запуска сохраняются в MLflow.
 
 ```bash
-.venv/bin/mlflow server --host 127.0.0.1 --port 5000 \
-  --backend-store-uri sqlite:///mlflow.db --artifacts-destination ./mlartifacts
-```
-
-## Обучение и оценка
-
-Во втором терминале из той же папки запусти версии по очереди.
-
-```bash
-export MLFLOW_TRACKING_URI=http://127.0.0.1:5000
 .venv/bin/python train.py --version v1
 .venv/bin/python train.py --version v2
 .venv/bin/python train.py --version v3
+```
+
+В той же сессии терминала выпусти `v3` и запусти API. При выпуске скрипт выбирает запуск с `git_dirty=false`, повторно оценивает модель и проверяет порог.
+
+```bash
+candidate=$(.venv/bin/python release_pipeline.py prepare '{"model_version":"v3"}')
+evaluation=$(.venv/bin/python release_pipeline.py evaluate "$candidate")
+.venv/bin/python release_pipeline.py publish "$evaluation"
+.venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 8000
+```
+
+В другом терминале проверь API.
+
+```bash
+curl -fsS http://127.0.0.1:8000/health
+curl -fsS http://127.0.0.1:8000/version
+curl -fsS -X POST http://127.0.0.1:8000/predict \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"Хочу вернуть деньги за курс"}'
+```
+
+`/health` возвращает `status: ok`. `/version` показывает версию модели, номер в реестре и ID запуска MLflow. В ответе `/predict` есть категория, версия модели и `request_id`. Пустой текст и текст длиннее 500 символов возвращают код 422. При старте API загружает модель с алиасом `active`. После смены алиаса перезапусти API.
+
+## Запуск в Docker
+
+Запусти Docker Desktop. Если MLflow еще работает в старом терминале, останови его через Ctrl+C, чтобы освободить порт 5000. Затем из папки проекта выполни:
+
+```bash
+docker compose up -d --build
+docker compose ps
+```
+
+- [MLflow](http://127.0.0.1:5000). В интерфейсе открой эксперимент `course-support-ml` и раздел Models. Compose использует `mlflow.db` и `mlartifacts/` из папки проекта, поэтому прежние запуски и зарегистрированная модель доступны после переноса.
+- [Airflow](http://127.0.0.1:8080). Логин `admin`. На первом запуске пароль появится в логах.
+
+```bash
+docker compose logs airflow
+```
+
+Когда в логах появится `Airflow is ready`, можно открыть интерфейс. Настройки и история Airflow хранятся в томе `airflow-data`, а файлы DAG будут загружаться из папки `dags/`.
+
+## Обучение и оценка
+
+```bash
+docker compose exec airflow /home/airflow/model-venv/bin/python /workspace/train.py --version v1
+docker compose exec airflow /home/airflow/model-venv/bin/python /workspace/train.py --version v2
+docker compose exec airflow /home/airflow/model-venv/bin/python /workspace/train.py --version v3
 ```
 
 - v1 обучается на `train.csv` и использует отдельные слова.
@@ -37,4 +73,20 @@ export MLFLOW_TRACKING_URI=http://127.0.0.1:5000
 
 Все версии используют один проверочный набор `eval-v1`. При точности ниже 80% скрипт сохраняет запуск и возвращает код 1. При проходе порога возвращает код 0.
 
-Открой [MLflow](http://127.0.0.1:5000) и выбери эксперимент `course-support-ml`. В каждом запуске есть точность, параметры модели, Git-коммит, хеши данных, отчет `eval_report.json` и обученная модель `classifier`. Тег `git_dirty` показывает, были ли незакоммиченные правки в скрипте, зависимостях или данных. Для отчета используй запуск после коммита.
+В эксперименте `course-support-ml` в MLflow сохранены точность, параметры модели, Git-коммит, хеши данных, отчет `eval_report.json` и обученная модель `classifier`. Новые запуски также сохраняют точную команду `run_command` и версию подготовки текста `preprocessing_version`. Тег `git_dirty` показывает, были ли незакоммиченные правки в скрипте, зависимостях или данных. Для отчета используй запуск после коммита.
+
+`train.csv` содержит 100 учебных обращений. В `train_v2.csv` добавлены 40 новых примеров, по 8 на категорию. Для оценки используется отдельный `eval.csv` версии `eval-v1`. В нем 20 обращений, включая 5 с некорректным вводом. Подготовка текста версии 1 удаляет пробелы по краям и строит признаки TF-IDF. Диапазон n-грамм хранится в параметре `ngram_range`, seed обучения хранится в `random_state`. Версии Python, scikit-learn и MLflow записываются при каждом обучении. Зависимости модели сохраняются рядом с ее файлом.
+
+## Проверка выпуска в Airflow
+
+Открой [Airflow](http://127.0.0.1:8080) и выбери DAG `course_support_release`. Запускай его вручную с параметром `model_version`. DAG берет последний завершенный запуск этой версии с `git_dirty=false`, сверяет хеши данных и заново оценивает сохраненную модель на `eval-v1`.
+
+| Запуск | Что должно произойти |
+|---|---|
+| v3 | Точность 14 из 15. Все четыре шага проходят. Алиас `active` указывает на версию модели из этого запуска. Для уже зарегистрированной v3 это версия 1. |
+| v1 | Точность 10 из 15. Шаг `check_quality` блокирует выпуск. В Registry алиас `active` остается у v3. |
+| v3 повторно | DAG переиспользует версию Registry из того же запуска MLflow. Новая версия в Registry не появляется. |
+
+Точность видна в логе задачи `evaluate_model`. Активную версию проверь в разделе **Model registry** у модели `course-support-classifier`.
+
+Чтобы остановить оба сервиса и сохранить историю, выполни `docker compose down`.

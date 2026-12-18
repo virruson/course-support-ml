@@ -1,5 +1,7 @@
 .venv/
+.env
 __pycache__/
 mlflow.db*
+mlflow-local.db*
 mlartifacts/
 mlruns/

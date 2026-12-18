@@ -2,10 +2,12 @@ import argparse
 import csv
 import platform
 import subprocess
+import sys
 from hashlib import sha256
 from io import StringIO
 from os import getenv
 from pathlib import Path
+from shlex import join
 
 import mlflow
 import mlflow.sklearn
@@ -22,6 +24,7 @@ EXPERIMENT_NAME = "course-support-ml"
 EVAL_VERSION = "eval-v1"
 EVAL_SHA256 = "8e9fcdb1073d59f6ba2c3b442a26e62313bd1cc09b7ac2b020805e6339358077"
 QUALITY_THRESHOLD = 0.80
+PREPROCESSING_VERSION = 1
 MAX_ITER = 1000
 RANDOM_STATE = 42
 
@@ -37,7 +40,7 @@ VERSIONS = {
 
 
 def load_csv(filename, expected_hash):
-    # Читаем те же данные, для которых проверили хеш.
+    # читаем те же данные, для которых проверили хеш
     content = (DATA_DIR / filename).read_bytes()
     if sha256(content).hexdigest() != expected_hash:
         raise ValueError(f"Файл {filename} изменился. Проверь версию данных.")
@@ -56,7 +59,7 @@ def validate_text(text):
 
 
 def git_tags():
-    # Коммит указывает на сохраненный код. Отдельно отмечаем локальные правки.
+    # коммит указывает на сохраненный код. Отдельно отмечаем локальные правки
     try:
         commit = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=PROJECT_DIR, text=True, stderr=subprocess.DEVNULL
@@ -81,7 +84,7 @@ def main():
     train_rows = load_csv(train_file, TRAIN_FILES[train_file])
     eval_rows = load_csv("eval.csv", EVAL_SHA256)
 
-    # Проверяем вход отдельно. Пустые и длинные запросы не идут в модель.
+    # проверяем вход отдельно. Пустые и длинные запросы не идут в модель
     validation_failures = [
         row["id"]
         for row in eval_rows
@@ -104,8 +107,10 @@ def main():
             "eval_sha256": EVAL_SHA256,
         })
         mlflow.log_params({
+            "run_command": join(sys.orig_argv),
             "train_file": train_file,
             "train_count": len(train_rows),
+            "preprocessing_version": PREPROCESSING_VERSION,
             "ngram_range": str(ngram_range),
             "max_iter": MAX_ITER,
             "random_state": RANDOM_STATE,
@@ -136,7 +141,7 @@ def main():
             "invalid_checks_passed": invalid_count,
         })
 
-        # По идентификатору можно найти пример в eval.csv и разобрать ошибку.
+        # по идентификатору можно найти пример в eval.csv и разобрать ошибку
         errors = [
             {"id": row["id"], "expected": label, "predicted": actual}
             for row, label, actual in zip(valid_rows, expected, predictions)
@@ -149,7 +154,7 @@ def main():
             "errors": errors,
         }
         mlflow.log_dict(report, "eval_report.json")
-        # Сохраняем TF-IDF и классификатор вместе, чтобы повторить прогноз.
+        # сохраняем TF-IDF и классификатор вместе, чтобы повторить прогноз
         mlflow.sklearn.log_model(
             model,
             name="classifier",
@@ -168,7 +173,7 @@ def main():
     print(f"Некорректный ввод: {invalid_count} из {invalid_count} проверок пройдено.")
     print(f"Точность: {correct} из {len(valid_rows)} ({accuracy:.2%}).")
 
-    # Запуск уже записан в MLflow, даже если проверка качества его блокирует.
+    # запуск уже записан в MLflow, даже если проверка качества его блокирует
     if not passed:
         print(f"Выпуск заблокирован. Порог: {QUALITY_THRESHOLD:.0%}.")
         return 1

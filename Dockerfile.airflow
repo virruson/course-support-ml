@@ -1,0 +1,9 @@
+FROM apache/airflow:3.4.1-python3.14
+
+USER airflow
+COPY --chown=airflow:root requirements.txt /tmp/project-requirements.txt
+
+# держим библиотеки обучения отдельно от библиотек Airflow
+RUN python -m venv /home/airflow/model-venv \
+    && PIP_USER=false /home/airflow/model-venv/bin/python -m pip install \
+        --no-cache-dir -r /tmp/project-requirements.txt
