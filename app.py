@@ -1,5 +1,8 @@
+import json
+import logging
 from contextlib import asynccontextmanager
 from os import getenv
+from time import perf_counter
 from uuid import uuid4
 
 import mlflow
@@ -46,6 +49,33 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Классификатор обращений", lifespan=lifespan)
+request_log = logging.getLogger("uvicorn.error")
+
+
+@app.middleware("http")
+async def log_request(request: Request, call_next):
+    started = perf_counter()
+    request.state.request_id = uuid4().hex
+    status_code = 500
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+        response.headers["X-Request-ID"] = request.state.request_id
+        return response
+    finally:
+        version = request.app.state.version
+        request_log.info(json.dumps({
+            "event": "request",
+            "request_id": request.state.request_id,
+            "route": getattr(request.scope.get("route"), "path", None),
+            "status_code": status_code,
+            "duration_ms": round((perf_counter() - started) * 1000, 3),
+            "model_version": version.model_version,
+            "registry_version": version.registry_version,
+            "input_chars": getattr(request.state, "input_chars", None),
+            "inference_ms": getattr(request.state, "inference_ms", None),
+            "category": getattr(request.state, "category", None),
+        }, ensure_ascii=False))
 
 
 @app.exception_handler(RequestValidationError)
@@ -65,13 +95,18 @@ def version(request: Request) -> VersionResponse:
 
 @app.post("/predict")
 def predict(body: PredictionRequest, request: Request) -> PredictionResponse:
+    text = body.text.strip()
+    request.state.input_chars = len(text)
     error = validate_text(body.text)
     if error:
         raise HTTPException(status_code=422, detail=error)
 
-    category = request.app.state.model.predict([body.text.strip()])[0]
+    started = perf_counter()
+    category = str(request.app.state.model.predict([text])[0])
+    request.state.inference_ms = round((perf_counter() - started) * 1000, 3)
+    request.state.category = category
     return PredictionResponse(
-        category=str(category),
+        category=category,
         model_version=request.app.state.version.model_version,
-        request_id=uuid4().hex,
+        request_id=request.state.request_id,
     )
